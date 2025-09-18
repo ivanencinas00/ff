@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Reproductor MP3 Offline</title>
+  <meta name="theme-color" content="#111827">
+  <link rel="manifest" href="manifest.webmanifest">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    :root{--bg:#0f172a;--card:#0b1220;--muted:#9aa4b2;--accent:#60a5fa}
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Arial;color:#e6eef8;background:linear-gradient(180deg,var(--bg),#071029);}
+    .wrap{max-width:900px;margin:28px auto;padding:20px;border-radius:12px;background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));box-shadow:0 6px 30px rgba(2,6,23,0.6)}
+    h1{margin:0 0 10px;font-size:20px}
+    p.lead{color:var(--muted);margin:0 0 18px}
+    .controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+    button{background:var(--accent);border:none;padding:10px 14px;border-radius:9px;color:#06293b;cursor:pointer;font-weight:600}
+    .file-drop{margin-top:14px;padding:18px;border-radius:10px;border:2px dashed rgba(255,255,255,0.04);min-height:90px;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+    .list{margin-top:16px}
+    .track{display:flex;align-items:center;justify-content:space-between;padding:10px;border-radius:9px;margin-bottom:8px;background:rgba(255,255,255,0.02)}
+    .meta{display:flex;gap:12px;align-items:center}
+    .meta strong{font-size:14px}
+    .small{font-size:12px;color:var(--muted)}
+    .btns button{background:transparent;color:var(--accent);border:1px solid rgba(255,255,255,0.03);padding:6px 8px;border-radius:8px}
+    footer{margin-top:18px;color:var(--muted);font-size:13px}
+    .qr-container{margin-top:10px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Reproductor MP3 - Offline</h1>
+    <p class="lead">Sube archivos MP3 y reprodúcelos sin conexión. Esta página funciona como PWA: puedes "Instalar" la app (en Chrome/Edge) y usarla sin internet.</p>
+
+    <div class="controls">
+      <input id="file" type="file" accept="audio/mpeg, audio/mp3" multiple />
+      <button id="clearAll">Borrar todo</button>
+      <button id="exportZip">Exportar .zip (descarga)</button>
+      <div style="margin-left:auto" id="installWrap"></div>
+    </div>
+
+    <div id="drop" class="file-drop">Arrastra y suelta archivos MP3 aquí, o usa el botón "Elegir"</div>
+
+    <div class="list" id="tracks"></div>
+
+    <footer>
+      Recomendado: usar Chrome/Edge en escritorio o Android para mejor soporte PWA. Los archivos quedan guardados localmente en tu navegador (IndexedDB). Si borrás datos del navegador, se perderán.
+    </footer>
+  </div>
+
+  <script>
+  const DB_NAME = 'mp3-offline-db';
+  const STORE = 'tracks';
+  let db;
+  function openDB(){
+    return new Promise((res,rej)=>{
+      const rq = indexedDB.open(DB_NAME,1);
+      rq.onupgradeneeded = e => { const d = e.target.result; if(!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE,{keyPath:'id'}); };
+      rq.onsuccess = e => { db = e.target.result; res(db); };
+      rq.onerror = e => rej(e);
+    });
+  }
+  function putTrack(track){
+    return new Promise((res,rej)=>{
+      const tx = db.transaction(STORE,'readwrite');
+      const s = tx.objectStore(STORE);
+      s.put(track);
+      tx.oncomplete = ()=>res();
+      tx.onerror = e=>rej(e);
+    });
+  }
+  function getAllTracks(){
+    return new Promise((res,rej)=>{
+      const tx = db.transaction(STORE,'readonly');
+      const s = tx.objectStore(STORE);
+      const all = s.getAll();
+      all.onsuccess = ()=>res(all.result);
+      all.onerror = e=>rej(e);
+    });
+  }
+  function deleteTrack(id){
+    return new Promise((res,rej)=>{
+      const tx = db.transaction(STORE,'readwrite');
+      const s = tx.objectStore(STORE);
+      s.delete(id);
+      tx.oncomplete = ()=>res();
+      tx.onerror = e=>rej(e);
+    });
+  }
+  function clearAll(){
+    return new Promise((res,rej)=>{
+      const tx = db.transaction(STORE,'readwrite');
+      const s = tx.objectStore(STORE);
+      s.clear();
+      tx.oncomplete = ()=>res();
+      tx.onerror = e=>rej(e);
+    });
+  }
+
+  const fileEl = document.getElementById('file');
+  const drop = document.getElementById('drop');
+  const tracksWrap = document.getElementById('tracks');
+  const clearAllBtn = document.getElementById('clearAll');
+  const exportZipBtn = document.getElementById('exportZip');
+  const installWrap = document.getElementById('installWrap');
+
+  async function addFiles(files){
+    for(const f of files){
+      if(!f.type.startsWith('audio')) continue;
+      const id = crypto.randomUUID();
+      const arr = await f.arrayBuffer();
+      const track = { id, name: f.name, size: f.size, type: f.type, blob: new Blob([arr], {type: f.type}), created: Date.now() };
+      await putTrack(track);
+    }
+    await refreshList();
+  }
+
+  function mkAudioControls(track){
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.preload = 'auto';
+    audio.style.width='320px';
+    const url = URL.createObjectURL(track.blob);
+    audio.src = url;
+    return audio;
+  }
+
+  async function refreshList(){
+    tracksWrap.innerHTML = '';
+    const all = await getAllTracks();
+    if(all.length===0){ tracksWrap.innerHTML = '<p class="small">No hay pistas guardadas.</p>'; return; }
+    all.sort((a,b)=>b.created-a.created);
+    for(const t of all){
+      const div = document.createElement('div'); div.className='track';
+      const meta = document.createElement('div'); meta.className='meta';
+      const txt = document.createElement('div'); txt.innerHTML = `<strong>${t.name}</strong><div class="small">${(t.size/1024/1024).toFixed(2)} MB</div>`;
+      meta.appendChild(txt);
+      const audio = mkAudioControls(t);
+      meta.appendChild(audio);
+      div.appendChild(meta);
+
+      const btns = document.createElement('div'); btns.className='btns';
+      const dl = document.createElement('button'); dl.textContent='Descargar'; dl.onclick = ()=>{
+        const a = document.createElement('a'); a.href = URL.createObjectURL(t.blob); a.download = t.name; a.click(); URL.revokeObjectURL(a.href);
+      };
+      const del = document.createElement('button'); del.textContent='Borrar'; del.onclick = async ()=>{ if(confirm('Borrar este archivo?')){ await deleteTrack(t.id); await refreshList(); } };
+      const qr = document.createElement('button'); qr.textContent='QR'; qr.onclick = ()=>{
+        const qrDiv = document.createElement('div'); qrDiv.className='qr-container';
+        new QRCode(qrDiv, {
+          text: location.origin + location.pathname + "?track=" + encodeURIComponent(t.id),
+          width: 128,
+          height: 128
+        });
+        div.appendChild(qrDiv);
+      };
+      btns.appendChild(dl); btns.appendChild(del); btns.appendChild(qr);
+      div.appendChild(btns);
+      tracksWrap.appendChild(div);
+    }
+  }
+
+  ['dragenter','dragover'].forEach(ev=>{
+    drop.addEventListener(ev,e=>{ e.preventDefault(); drop.style.borderColor='#2b6cb0'; drop.style.background='rgba(96,165,250,0.03)'; });
+  });
+  ['dragleave','drop'].forEach(ev=>{
+    drop.addEventListener(ev,e=>{ e.preventDefault(); drop.style.borderColor=''; drop.style.background=''; });
+  });
+  drop.addEventListener('drop',async e=>{ const dt = e.dataTransfer; if(!dt) return; await addFiles(dt.files); });
+
+  fileEl.addEventListener('change', async e=>{ const f = e.target.files; if(!f) return; await addFiles(f); fileEl.value=''; });
+
+  clearAllBtn.addEventListener('click', async ()=>{ if(confirm('Borrar TODOS los archivos guardados?')){ await clearAll(); await refreshList(); }});
+
+  exportZipBtn.addEventListener('click', async ()=>{
+    const all = await getAllTracks();
+    if(all.length===0){ alert('No hay archivos para exportar'); return; }
+    if(window.JSZip){
+      const zip = new JSZip();
+      for(const t of all) zip.file(t.name, t.blob);
+      const content = await zip.generateAsync({type:'blob'});
+      const a = document.createElement('a'); a.href=URL.createObjectURL(content); a.download='tracks.zip'; a.click(); URL.revokeObjectURL(a.href);
+    } else {
+      if(!confirm('JSZip no está incluido en esta página. ¿Descargar archivos uno por uno en su lugar?')) return;
+      for(const t of all){ const a=document.createElement('a'); a.href=URL.createObjectURL(t.blob); a.download=t.name; a.click(); URL.revokeObjectURL(a.href); await new Promise(r=>setTimeout(r,200)); }
+    }
+  });
+
+  let deferredPrompt;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault(); deferredPrompt = e;
+    const btn = document.createElement('button'); btn.textContent='Instalar app'; btn.onclick = async ()=>{
+      deferredPrompt.prompt(); const choice = await deferredPrompt.userChoice; if(choice.outcome==='accepted'){ alert('App instalada — podrás usarla sin conexión.'); }
+    };
+    installWrap.appendChild(btn);
+  });
+
+  (async ()=>{
+    await openDB(); await refreshList();
+    if('serviceWorker' in navigator){
+      try{ await navigator.serviceWorker.register('sw.js'); console.log('SW registrado'); }catch(e){console.warn('SW error',e);} }
+    const params = new URLSearchParams(location.search);
+    if(params.has('track')){
+      const id = params.get('track');
+      const all = await getAllTracks();
+      const t = all.find(x=>x.id===id);
+      if(t){
+        const audio = new Audio(URL.createObjectURL(t.blob));
+        audio.preload = 'auto';
+        audio.autoplay = true;
+        audio.controls = true;
+        document.body.appendChild(audio);
+        audio.play().catch(err=>console.log('Autoplay bloqueado:', err));
+      }
+    }
+  })();
+  </script>
+</body>
+</html>
